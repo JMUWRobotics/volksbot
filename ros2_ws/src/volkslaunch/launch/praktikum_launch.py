@@ -55,7 +55,7 @@ def generate_launch_description():
 
         # launch files
         calibration_nodes,
-        gamepad_nodes,
+        # gamepad_nodes,
         lms_nodes,
         motor_controller_nodes,
         odometry_nodes

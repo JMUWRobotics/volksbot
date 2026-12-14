@@ -70,9 +70,13 @@ ament_target_dependencies(calibration
 )
 target_link_libraries(calibration "${cpp_typesupport_target}") 
 
+add_executable(freespace src/freespace.cc)
+ament_target_dependencies(freespace  rclcpp sensor_msgs geometry_msgs volksface)
+
+
 # Install executables
 install(
-  TARGETS calibration volksbot
+  TARGETS calibration volksbot freespace 
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -80,6 +84,8 @@ install(
 # if other packages includes the 'volksbot' package, it automatically gets access 
 # to the exported dependencies
 ament_export_dependencies(rclcpp std_msgs sensor_msgs nav_msgs tf2 tf2_ros tf2_geometry_msgs)
+
+
 
 
 # Install launch files.
@@ -90,3 +96,7 @@ install(DIRECTORY
 )
 
 ament_package()
+
+
+
+
