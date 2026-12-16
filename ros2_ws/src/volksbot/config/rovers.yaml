@@ -35,7 +35,7 @@ use_full_rover_table_output: false
 # motor_controller_port  # [optional] port to be passed to the specified motor controller, else automatic detection
 # udev_symlink           # device port mapping (usually: /dev/xyz) as noted in 42-usb-serial-volksbot.rules
 # ip_lms                 # static ip of laserscanner
-# ip_livox               # [TODO] static ip of livox lidar
+# ip_livox               # static ip of livox lidar
 # wheel_mapping          # 2x2 matrix mapping wheels to motors [ m0_w0, m0_w1, 
 #                                                                m1_w0, m1_w1 ]
 # if wheel_mapping is missing will default to identity matrix 
@@ -49,6 +49,7 @@ wheel_base:             40.5    # 32 + 2*8.5/2
 motor_controller:       EPOS4
 udev_symlink:           /dev/EPOS4
 ip_lms:                 192.168.0.14
+ip_livox:               192.168.0.101
 wheel_mapping:          [  0, -1, 
                            1,  0 ]
 
@@ -61,6 +62,7 @@ wheel_base:             40.75   # 32 + (9 + 8.5) / 2
 motor_controller:       EPOS4
 udev_symlink:           /dev/EPOS4
 ip_lms:                 192.168.0.12
+ip_livox:               192.168.0.102
 wheel_mapping:          [  0, -1, 
                            1,  0 ]
 
@@ -73,7 +75,7 @@ wheel_base:             40.0    # 32 + 2*8/2
 motor_controller:       EPOS4
 udev_symlink:           /dev/EPOS4
 ip_lms:                 192.168.0.13
-ip_livox:               192.168.1.100
+ip_livox:               192.168.0.103
 wheel_mapping:          [  1,  0, 
                            0, -1 ]
 
@@ -86,7 +88,7 @@ wheel_base:             40.0    # 32 + 2*8/2
 motor_controller:       EPOS4
 udev_symlink:           /dev/EPOS4
 ip_lms:                 192.168.0.15
-ip_livox:               192.168.1.100
+ip_livox:               192.168.0.104
 wheel_mapping:          [  1,  0, 
                            0, -1 ]
 

@@ -1,6 +1,7 @@
 /////////////////////////////////////////////////////////////////////////////
 // @file    volksbot.cc
-// @brief   broadcasting automatic detection and selection of rover configuration
+// @brief   broadcasting automatic detection and selection of rover
+// configuration
 // @author  Nico Schubert
 // @date    25.08.2025
 /////////////////////////////////////////////////////////////////////////////
@@ -9,17 +10,18 @@
  * If a specific rover should be manually selected, call:
  *      ros2 run volksbot volksbot ${rover_name}
  * with the specified rover name to force select that rover.
- * 
+ *
  * Otherwise leave blank and automatic search will be used for rover detection
  */
 
-
 #include "volksface/volksbot.h"
-
+#include <functional>
+#include <string>
+#include <strings.h>
 
 #ifdef USE_LOGGING_VOLKSBOT
-    #undef USE_LOGGING
-    #define USE_LOGGING USE_LOGGING_VOLKSBOT
+#undef USE_LOGGING
+#define USE_LOGGING USE_LOGGING_VOLKSBOT
 #endif
 
 #define LOGGING_NAME "Volksbot"
@@ -39,13 +41,15 @@
 #include <vector>
 
 // internet libraries
-#include <fcntl.h>
 #include <errno.h>
-#include <sys/socket.h>
-#include <resolv.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
+#include <resolv.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "yaml-cpp/yaml.h"
 
@@ -56,7 +60,6 @@ using namespace std::chrono_literals;
 #include <rclcpp/rclcpp.hpp>
 
 using namespace VB;
-
 
 //-----------------------------------------------------------------------------
 // STATIC STATE VARIABLES FOR BACKEND
@@ -69,174 +72,186 @@ static rclcpp::Publisher<msg::Rover>::SharedPtr pub_rover;
 static rclcpp::TimerBase::SharedPtr timer;
 
 static struct config_t {
-    static constexpr int max_possible_ping_tries = 9;
+  static constexpr int max_possible_ping_tries = 9;
 
-    int count_ping_tries = 1;
-    int ping_timeout_ms = 100;
-    std::chrono::seconds pub_period = 60s;
-    bool always_publish = true;
-    bool use_full_rover_table_output = false;
+  int count_ping_tries = 1;
+  int ping_timeout_ms = 100;
+  std::chrono::seconds pub_period = 60s;
+  bool always_publish = true;
+  bool use_full_rover_table_output = false;
 } config;
 
 struct DetailedRoverInfo : public Rover {
-    std::string description;
-    std::string controller_color;
+  std::string description;
+  std::string controller_color;
 };
 
 // fallback dummy when no rover could be detected
-static const Rover ROVER_DUMMY {
+static const Rover ROVER_DUMMY{
     "Dummy",
-    1.00,   // non zero to avoid divide-by-zero exceptions
-    1.00,   // non zero to avoid divide-by-zero exceptions
-    { { { 1.0f, 0.0f },
-        { 0.0f, 1.0f } } },
+    1.00, // non zero to avoid divide-by-zero exceptions
+    1.00, // non zero to avoid divide-by-zero exceptions
+    {{{1.0f, 0.0f}, {0.0f, 1.0f}}},
     MCD::ERROR,
     "",
     "",
-    ip_t( 0xff, 0xff, 0xff, 0xff ),
-    false
-};
+    ip_t(0xff, 0xff, 0xff, 0xff),
+    false};
 
 static std::vector<DetailedRoverInfo> rovers;
-static const Rover* active_rover = &ROVER_DUMMY;
+static const Rover *active_rover = &ROVER_DUMMY;
 static int active_rover_index = -1;
-
 
 //-----------------------------------------------------------------------------
 // ROVER PARSING AND IMPLEMENTATION
 //-----------------------------------------------------------------------------
 
-static bool parse_rover( const YAML::Node& rover_map, DetailedRoverInfo& out_rover ) {
-    if( !rover_map.IsMap() ) {
-        LOG_LN_WARN( COL(FG_RED, "could not parse rover: invalide yaml input") );
-        return false;
+static bool parse_rover(const YAML::Node &rover_map,
+                        DetailedRoverInfo &out_rover) {
+  if (!rover_map.IsMap()) {
+    LOG_LN_WARN(COL(FG_RED, "could not parse rover: invalide yaml input"));
+    return false;
+  }
+
+  if (!rover_map["name"] || !rover_map["wheel_diameter"] ||
+      !rover_map["wheel_base"] || !rover_map["motor_controller"] ||
+      !rover_map["udev_symlink"] || !rover_map["ip_lms"]) {
+    LOG_LN_WARN(
+        COL(FG_RED, "could not parse rover: not all parameters supplied"));
+    return false;
+  }
+
+  // mandatory parameters
+  std::string name, motor_controller, udev_symlink, ip_lms;
+  float wheel_diameter, wheel_base;
+
+  name = rover_map["name"].as<std::string>();
+  wheel_diameter = rover_map["wheel_diameter"].as<float>();
+  wheel_base = rover_map["wheel_base"].as<float>();
+  motor_controller = rover_map["motor_controller"].as<std::string>();
+  udev_symlink = rover_map["udev_symlink"].as<std::string>();
+  ip_lms = rover_map["ip_lms"].as<std::string>();
+
+  // optional parameters
+  std::string motor_controller_port = "", description = "",
+              controller_color = "";
+  ip_t livox{}; // default: invalid ip
+
+  if (rover_map["description"])
+    description = rover_map["description"].as<std::string>();
+
+  if (rover_map["controller_color"])
+    controller_color = rover_map["controller_color"].as<std::string>();
+
+  if (rover_map["motor_controller_port"])
+    motor_controller_port =
+        rover_map["motor_controller_port"].as<std::string>();
+
+  if (rover_map["ip_livox"]) {
+    std::string ip_livox = rover_map["ip_livox"].as<std::string>();
+    if (!ip_t::from_string(ip_livox, livox)) { // invalide ipv4
+      LOG_LN_ERROR(COL(FG_RED, "ip_livox was supplied but could not be parsed "
+                               "for rover %s: ip_livox = %s"),
+                   name.c_str(), ip_livox.c_str());
+      return false;
     }
+  }
 
-    if( !rover_map["name"]                   ||
-        !rover_map["wheel_diameter"]         ||
-        !rover_map["wheel_base"]             ||
-        !rover_map["motor_controller"]       ||
-        !rover_map["udev_symlink"]           ||
-        !rover_map["ip_lms"]                 
-    ) {
-        LOG_LN_WARN( COL(FG_RED, "could not parse rover: not all parameters supplied") );
-        return false;
+  float wheel_map[4] = {1.0f, 0.0f, 0.0f, 1.0f}; // default: direct mapping
+  if (rover_map["wheel_mapping"]) {
+    YAML::Node wm_node = rover_map["wheel_mapping"];
+    if (wm_node.IsSequence() && wm_node.size() == 4) {
+      for (uint i = 0; i < 4; i++) {
+        wheel_map[i] = wm_node[i].as<float>();
+      }
+    } else {
+      LOG_LN_WARN(COL(FG_YELLOW, "could not parse wheel_mapping for rover %s: "
+                                 "invalide format, using default"),
+                  name.c_str());
     }
+  }
 
-    // mandatory parameters
-    std::string name, motor_controller, udev_symlink, ip_lms;
-    float wheel_diameter, wheel_base;
+  MCD::MCD mcd = MCD::from_string(motor_controller);
 
-    name                  = rover_map["name"]            .as<std::string>();
-    wheel_diameter        = rover_map["wheel_diameter"]  .as<float>();
-    wheel_base            = rover_map["wheel_base"]      .as<float>();
-    motor_controller      = rover_map["motor_controller"].as<std::string>();
-    udev_symlink          = rover_map["udev_symlink"]    .as<std::string>();
-    ip_lms                = rover_map["ip_lms"]          .as<std::string>();
-    
-    // optional parameters
-    std::string motor_controller_port="", description="", controller_color="";
-    ip_t livox{}; // default: invalid ip
-    
-    if ( rover_map["description"] )
-        description = rover_map["description"].as<std::string>();
-    
-    if ( rover_map["controller_color"] )
-        controller_color = rover_map["controller_color"].as<std::string>();
-    
-    if ( rover_map["motor_controller_port"] )
-        motor_controller_port = rover_map["motor_controller_port"].as<std::string>();
-    
-    if ( rover_map["ip_livox"] ) {
-        std::string ip_livox = rover_map["ip_livox"].as<std::string>();
-        if( !ip_t::from_string( ip_livox, livox ) ) { // invalide ipv4
-            LOG_LN_ERROR( COL(FG_RED, "ip_livox was supplied but could not be parsed for rover %s: ip_livox = %s"), name.c_str(), ip_livox.c_str() );
-            return false;
-        }
-    }
+  ip_t lms;
+  if (!ip_t::from_string(ip_lms, lms)) { // invalide ipv4
+    LOG_LN_ERROR(
+        COL(FG_RED, "ip_lms could not be parsed for rover %s: ip_lms = %s"),
+        name.c_str(), ip_lms.c_str());
+    return false;
+  }
 
-    float wheel_map[4] = { 1.0f, 0.0f, 0.0f, 1.0f }; // default: direct mapping
-    if( rover_map["wheel_mapping"] ) {
-        YAML::Node wm_node = rover_map["wheel_mapping"];
-        if( wm_node.IsSequence() && wm_node.size() == 4 ) {
-            for( uint i=0; i < 4; i++ ) {
-                wheel_map[i] = wm_node[i].as<float>();
-            }
-        } else {
-            LOG_LN_WARN( COL(FG_YELLOW, "could not parse wheel_mapping for rover %s: invalide format, using default"), name.c_str() );
-        }
-    }
+  out_rover.name = name;
+  out_rover.wheel_diameter = wheel_diameter;
+  out_rover.wheel_base = wheel_base;
+  out_rover.motor_controller = mcd;
+  out_rover.motor_controller_port = motor_controller_port;
+  out_rover.udev_symlink = udev_symlink;
+  out_rover.ip_lms = lms;
+  out_rover.ip_livox = livox;
+  out_rover.description = description;
+  out_rover.controller_color = controller_color;
+  out_rover.wheel_mapping = {
+      {{wheel_map[0], wheel_map[1]}, {wheel_map[2], wheel_map[3]}}};
 
-    MCD::MCD mcd = MCD::from_string( motor_controller );
-    
-    ip_t lms;
-    if( !ip_t::from_string( ip_lms, lms ) ) { // invalide ipv4
-        LOG_LN_ERROR( COL(FG_RED, "ip_lms could not be parsed for rover %s: ip_lms = %s"), name.c_str(), ip_lms.c_str() );
-        return false;
-    }
-
-    out_rover.name                  = name;
-    out_rover.wheel_diameter        = wheel_diameter;
-    out_rover.wheel_base            = wheel_base;
-    out_rover.motor_controller      = mcd;
-    out_rover.motor_controller_port = motor_controller_port;
-    out_rover.udev_symlink          = udev_symlink;
-    out_rover.ip_lms                = lms;
-    out_rover.ip_livox              = livox;
-    out_rover.description           = description;
-    out_rover.controller_color      = controller_color;
-    out_rover.wheel_mapping         = { { { wheel_map[0], wheel_map[1] },
-                                          { wheel_map[2], wheel_map[3] } } };
-
-    return true;
+  return true;
 }
-static void parse_config( const YAML::Node& cfg_map ) {
-    if( auto n = cfg_map["ping_tries"] ) {
-        config.count_ping_tries = std::max( 0, std::min( n.as<int>( config.count_ping_tries ), config_t::max_possible_ping_tries ) );
-        LOG_LN_INFO( "ping_tries                  = " COL(FG_GREEN, "%d"), config.count_ping_tries );
-    }
+static void parse_config(const YAML::Node &cfg_map) {
+  if (auto n = cfg_map["ping_tries"]) {
+    config.count_ping_tries =
+        std::max(0, std::min(n.as<int>(config.count_ping_tries),
+                             config_t::max_possible_ping_tries));
+    LOG_LN_INFO("ping_tries                  = " COL(FG_GREEN, "%d"),
+                config.count_ping_tries);
+  }
 
-    if( auto n = cfg_map["ping_timeout_ms"] ) {
-        config.ping_timeout_ms = std::max( 0, n.as<int>( config.ping_timeout_ms ) );
-        LOG_LN_INFO( "ping_timeout_ms             = " COL(FG_GREEN, "%dms"), config.ping_timeout_ms );
-    }
+  if (auto n = cfg_map["ping_timeout_ms"]) {
+    config.ping_timeout_ms = std::max(0, n.as<int>(config.ping_timeout_ms));
+    LOG_LN_INFO("ping_timeout_ms             = " COL(FG_GREEN, "%dms"),
+                config.ping_timeout_ms);
+  }
 
-    if( auto n = cfg_map["publish_period_sec"] ) {
-        config.pub_period = std::chrono::seconds( std::max(0, n.as<int>( config.pub_period.count() )) );
-        LOG_LN_INFO( "publish_period_sec          = " COL(FG_GREEN, "%lds"), config.pub_period.count() );
-    }
+  if (auto n = cfg_map["publish_period_sec"]) {
+    config.pub_period =
+        std::chrono::seconds(std::max(0, n.as<int>(config.pub_period.count())));
+    LOG_LN_INFO("publish_period_sec          = " COL(FG_GREEN, "%lds"),
+                config.pub_period.count());
+  }
 
-    if( auto n = cfg_map["always_publish"] ) {
-        config.always_publish = n.as<bool>( config.always_publish );
-        LOG_LN_INFO( "always_publish              = " COL(FG_GREEN, "%s"), config.always_publish ? "true" : "false" );
-    }
+  if (auto n = cfg_map["always_publish"]) {
+    config.always_publish = n.as<bool>(config.always_publish);
+    LOG_LN_INFO("always_publish              = " COL(FG_GREEN, "%s"),
+                config.always_publish ? "true" : "false");
+  }
 
-    if( auto n = cfg_map["use_full_rover_table_output"] ) {
-        config.use_full_rover_table_output = n.as<bool>( config.use_full_rover_table_output );
-        // TODO?: does this really need a dedicated console output?
-        LOG_LN_INFO( "use_full_rover_table_output = " COL(FG_GREEN, "%s"), config.use_full_rover_table_output ? "true" : "false" );
-    }
+  if (auto n = cfg_map["use_full_rover_table_output"]) {
+    config.use_full_rover_table_output =
+        n.as<bool>(config.use_full_rover_table_output);
+    // TODO?: does this really need a dedicated console output?
+    LOG_LN_INFO("use_full_rover_table_output = " COL(FG_GREEN, "%s"),
+                config.use_full_rover_table_output ? "true" : "false");
+  }
 
-    LOG_LN_INFO(" ");
+  LOG_LN_INFO(" ");
 }
-static void parse_yaml( const std::string& file_path ) {
-    std::vector<YAML::Node> rovs = YAML::LoadAllFromFile( file_path );
+static void parse_yaml(const std::string &file_path) {
+  std::vector<YAML::Node> rovs = YAML::LoadAllFromFile(file_path);
 
-    auto it = rovs.begin();
-    parse_config( *it );
+  auto it = rovs.begin();
+  parse_config(*it);
 
-    while( ++it != rovs.end() ) {
-        DetailedRoverInfo out;
-        if( parse_rover( *it, out ) ) {
-            rovers.push_back( std::move(out) );
-        }
+  while (++it != rovs.end()) {
+    DetailedRoverInfo out;
+    if (parse_rover(*it, out)) {
+      rovers.push_back(std::move(out));
     }
-    
-    if (rovers.empty()) {
-        LOG_LN_WARN( COL(FG_YELLOW, "No rover configurations found in %s"), file_path.c_str() );
-    }
+  }
+
+  if (rovers.empty()) {
+    LOG_LN_WARN(COL(FG_YELLOW, "No rover configurations found in %s"),
+                file_path.c_str());
+  }
 }
-
 
 //------------------------------------------------------------------------------
 // VISUALIZATION
@@ -244,52 +259,78 @@ static void parse_yaml( const std::string& file_path ) {
 
 #define CENTER_FMT "%*s%s%*s"
 #define CENTER_PAD_LEFT(str_size, width) (int)((width - (str_size)) / 2)
-#define CENTER_PAD_RIGHT(str_size, width) (int)(width - (str_size) - CENTER_PAD_LEFT(str_size, width))
-// printf arguments to center a string as specified by CENTER_FMT; only for strlen(str) < width !!
-#define CENTER_ARGS(str, width) CENTER_PAD_LEFT(slen(str), width), "", (str), CENTER_PAD_RIGHT(slen(str), width), ""
-#define CENTER_XARGS(str, str_size, width) CENTER_PAD_LEFT(str_size, width), "", (str), CENTER_PAD_RIGHT(str_size, width), ""
+#define CENTER_PAD_RIGHT(str_size, width)                                      \
+  (int)(width - (str_size) - CENTER_PAD_LEFT(str_size, width))
+// printf arguments to center a string as specified by CENTER_FMT; only for
+// strlen(str) < width !!
+#define CENTER_ARGS(str, width)                                                \
+  CENTER_PAD_LEFT(slen(str), width), "", (str),                                \
+      CENTER_PAD_RIGHT(slen(str), width), ""
+#define CENTER_XARGS(str, str_size, width)                                     \
+  CENTER_PAD_LEFT(str_size, width), "", (str),                                 \
+      CENTER_PAD_RIGHT(str_size, width), ""
 
-
-static constexpr int slen(const char* str) { return std::char_traits<char>::length(str); }
-
-template<typename T, typename... Ts>
-static constexpr T max(T a, Ts... args) {
-    T m = a;
-    ((m = args > m ? args : m), ...);
-    return m;
+static constexpr int slen(const char *str) {
+  return std::char_traits<char>::length(str);
 }
 
-template<typename T>
-static std::vector<std::string> extract_string_entries( const std::vector<DetailedRoverInfo>& rovers, T DetailedRoverInfo::*member, std::string (*to_string_func)(const T&) ) {
-    std::vector<std::string> entries;
-    for( const auto& r : rovers ) {
-        entries.push_back( to_string_func( r.*member ) );
-    }
-    return entries;
-}
-static std::vector<std::string> extract_string_entries( const std::vector<DetailedRoverInfo>& rovers, std::string DetailedRoverInfo::*member ) {
-    return extract_string_entries<std::string>( rovers, member, [](const std::string& s) { return s; } );
+template <typename T, typename... Ts> static constexpr T max(T a, Ts... args) {
+  T m = a;
+  ((m = args > m ? args : m), ...);
+  return m;
 }
 
-static int get_max_string_length( const std::vector<std::string>& elements, const int min_len=0 ) {
-    int max_len = min_len;
-    for( const auto& e : elements ) {
-        int len = e.length();
-        if( len > max_len )
-            max_len = len;
-    }
-    return max_len;
+template <typename T>
+static std::vector<std::string>
+extract_string_entries(const std::vector<DetailedRoverInfo> &rovers,
+                       T DetailedRoverInfo::*member,
+                       std::string (*to_string_func)(const T &)) {
+  std::vector<std::string> entries;
+  for (const auto &r : rovers) {
+    entries.push_back(to_string_func(r.*member));
+  }
+  return entries;
 }
-template<typename T>
-static int get_max_string_length( const std::vector<DetailedRoverInfo>& rovers, T DetailedRoverInfo::*member, std::string (*to_string_func)(const T&), const int min_len=0 ) {
-    return get_max_string_length( extract_string_entries( rovers, member, to_string_func ), min_len );
-}
-static int get_max_string_member_length( const std::vector<DetailedRoverInfo>& rovers, std::string DetailedRoverInfo::*member, const int min_len=0 ) {
-    return get_max_string_length( extract_string_entries( rovers, member ), min_len );
+static std::vector<std::string>
+extract_string_entries(const std::vector<DetailedRoverInfo> &rovers,
+                       std::string DetailedRoverInfo::*member) {
+  return extract_string_entries<std::string>(
+      rovers, member, [](const std::string &s) { return s; });
 }
 
+static int get_max_string_length(const std::vector<std::string> &elements,
+                                 const int min_len = 0) {
+  int max_len = min_len;
+  for (const auto &e : elements) {
+    int len = e.length();
+    if (len > max_len)
+      max_len = len;
+  }
+  return max_len;
+}
+template <typename T>
+static int get_max_string_length(const std::vector<DetailedRoverInfo> &rovers,
+                                 T DetailedRoverInfo::*member,
+                                 std::string (*to_string_func)(const T &),
+                                 const int min_len = 0) {
+  return get_max_string_length(
+      extract_string_entries(rovers, member, to_string_func), min_len);
+}
+static int
+get_max_string_member_length(const std::vector<DetailedRoverInfo> &rovers,
+                             std::string DetailedRoverInfo::*member,
+                             const int min_len = 0) {
+  return get_max_string_length(extract_string_entries(rovers, member), min_len);
+}
 
-// To personalize the table output to full or minimal output the user can set the optional "use_full_rover_table_output" in the rover.yaml
+// To personalize the table output to full or minimal output the user can set
+// the optional "use_full_rover_table_output" in the rover.yaml
+//
+// clang-format off
+// Everything from here to the end of the file builds ANSI escape codes via
+// stringified macros (COL/XSTR/CNL/CPL/CHA). clang-format inserts a space
+// after '%' and ';' in these macro invocations, which corrupts the actual
+// escape sequences at runtime
 struct TableVisualizer {
     #define LPAD "   "
     #define SEP  " | "
@@ -349,6 +390,7 @@ struct TableVisualizer {
         static constexpr cnst_str selection_status_searching   = "  searching  ";
         static constexpr cnst_str selection_status_new_rover   = "  NEW ROVER  ";
         static constexpr cnst_str selection_status_not_changed = " not changed ";
+        static constexpr cnst_str selection_status_ambiguous   = "  AMBIGUOUS  ";
     };
 
     enum class Status {
@@ -401,7 +443,8 @@ struct TableVisualizer {
             slen(Titles::selection_status_validated), 
             slen(Titles::selection_status_searching), 
             slen(Titles::selection_status_new_rover), 
-            slen(Titles::selection_status_not_changed)
+            slen(Titles::selection_status_not_changed),
+            slen(Titles::selection_status_ambiguous)
         );
         int selection_width;
     } sizes;
@@ -953,446 +996,582 @@ const std::map<std::string, std::string> TableVisualizer::color_string_map = {
 
 static TableVisualizer visualizer;
 
-
 //-----------------------------------------------------------------------------
 // PINGING IMPLEMENTATION
 //-----------------------------------------------------------------------------
 
-#define PACKETSIZE  64
+#define PACKETSIZE 64
 struct packet {
-    struct icmphdr hdr;
-    char msg[PACKETSIZE-sizeof(icmphdr)];
+  struct icmphdr hdr;
+  char msg[PACKETSIZE - sizeof(icmphdr)];
 };
 
 /**
  * @brief ones complement checksum for icmp pings
- * 
+ *
  * @param b package as byte array
  * @param len length in bytes of package
  * @return unsigned short ones complement of checksum
  */
 static unsigned short checksum(const void *b, int len) {
-    unsigned short *buf = (unsigned short*)b;
-    
-    unsigned int sum=0;
-    for ( ; len > 1; len -= 2 )
-        sum += *buf++;
+  unsigned short *buf = (unsigned short *)b;
 
-    if ( len == 1 )
-        sum += *buf;
-    
-    sum  = (sum >> 16) + (sum & 0xFFFF);
-    sum += (sum >> 16);
-    
-    return ~sum;
+  unsigned int sum = 0;
+  for (; len > 1; len -= 2)
+    sum += *buf++;
+
+  if (len == 1)
+    sum += *buf;
+
+  sum = (sum >> 16) + (sum & 0xFFFF);
+  sum += (sum >> 16);
+
+  return ~sum;
 }
 
+// ---------------------------------------------------------------------------
+// OLD VERSION of ping() - disabled, kept for reference only.
+// Replaced by a new implementation below (TODO: implement).
+// ---------------------------------------------------------------------------
+#if 0
 /**
  * @brief pinging an ip address
- * 
+ *
  * @param ip static ipv4 ip address to ping
  * @return int 0 if ping OK else 1 if ping not OK
  */
-static int ping( 
-    const ip_t ip, 
-    const int pings, 
-    const int timeout_ms=100, 
-    std::function<void(int)> draw_callback = nullptr
-) {
-    static int cnt=1;
-    const int val=255;
+static int ping(const ip_t ip, const int pings, const int timeout_ms = 100,
+                std::function<void(int)> draw_callback = nullptr) {
+  static int cnt = 1;
+  const int val = 255;
 
-    int pid = getpid();
-    protoent *proto = getprotobyname("ICMP");
-    
-    sockaddr_in addr_ping;
-    bzero(&addr_ping, sizeof(addr_ping));
-    addr_ping.sin_family = AF_INET;
-    addr_ping.sin_port = 0;
-    addr_ping.sin_addr.s_addr = ip.raw;
-    
-    sockaddr_in *addr = &addr_ping;
-    
-    int sd = socket(PF_INET, SOCK_DGRAM, proto->p_proto);
-    if ( sd < 0 ) {
-        LOG_ERROR("Failed creating a socket");
-        return 1;
-    }
-    if ( setsockopt(sd, SOL_IP, IP_TTL, &val, sizeof(val)) != 0) {
-        LOG_ERROR("Failed setting TTL socket option");
-        return 1;
-    }
-    if ( fcntl(sd, F_SETFL, O_NONBLOCK) != 0 ) {
-        LOG_ERROR("Failed requesting nonblocking I/O");
-        return 1;
-    }
+  int pid = getpid();
+  protoent *proto = getprotobyname("ICMP");
 
-    packet pckt;
-    sockaddr_in r_addr;
-    for( int loop=0; loop < pings; loop++ ) {
-        socklen_t len = sizeof(r_addr);
+  sockaddr_in addr_ping;
+  bzero(&addr_ping, sizeof(addr_ping));
+  addr_ping.sin_family = AF_INET;
+  addr_ping.sin_port = 0;
+  addr_ping.sin_addr.s_addr = ip.raw;
 
-        if (draw_callback) {
-            draw_callback(loop);
-        }
+  sockaddr_in *addr = &addr_ping;
 
-        if ( recvfrom(sd, &pckt, sizeof(pckt), 0, (sockaddr*)&r_addr, &len) > 0 ) {
-            return 0;
-        }
-
-        bzero(&pckt, sizeof(pckt));
-        pckt.hdr.type = ICMP_ECHO;
-        pckt.hdr.un.echo.id = pid;
-
-        for ( unsigned long i = 0; i < sizeof(pckt.msg)-1; i++ )
-            pckt.msg[i] = i+'0';
-        
-        pckt.msg[sizeof(pckt.msg)-1] = 0;
-        pckt.hdr.un.echo.sequence = cnt++;
-        pckt.hdr.checksum = checksum(&pckt, sizeof(pckt));
-        
-        if ( sendto(sd, &pckt, sizeof(pckt), 0, (sockaddr*)addr, sizeof(*addr)) <= 0 ) {
-            LOG_ERROR("Failed to call sendto");
-        }
-
-        usleep(timeout_ms * 1000);
-    }
-    
+  int sd = socket(PF_INET, SOCK_DGRAM, proto->p_proto);
+  if (sd < 0) {
+    LOG_ERROR("Failed creating a socket");
     return 1;
-}
-[[maybe_unused]] static int ping( 
-    const char *adress, 
-    const int pings, 
-    const int timeout_ms=100, 
-    std::function<void(int)> draw_callback = nullptr
-) {
-    return ping( ip_t( *(long*)gethostbyname(adress)->h_addr ), pings, timeout_ms, draw_callback );
-}
-#define PING_SUCCESSFUL 0
+  }
+  if (setsockopt(sd, SOL_IP, IP_TTL, &val, sizeof(val)) != 0) {
+    LOG_ERROR("Failed setting TTL socket option");
+    return 1;
+  }
+  if (fcntl(sd, F_SETFL, O_NONBLOCK) != 0) {
+    LOG_ERROR("Failed requesting nonblocking I/O");
+    return 1;
+  }
 
+  packet pckt;
+  sockaddr_in r_addr;
+  for (int loop = 0; loop < pings; loop++) {
+    socklen_t len = sizeof(r_addr);
+
+    if (draw_callback) {
+      draw_callback(loop);
+    }
+
+    if (recvfrom(sd, &pckt, sizeof(pckt), 0, (sockaddr *)&r_addr, &len) > 0) {
+      return 0;
+    }
+
+    bzero(&pckt, sizeof(pckt));
+    pckt.hdr.type = ICMP_ECHO;
+    pckt.hdr.un.echo.id = pid;
+
+    for (unsigned long i = 0; i < sizeof(pckt.msg) - 1; i++)
+      pckt.msg[i] = i + '0';
+
+    pckt.msg[sizeof(pckt.msg) - 1] = 0;
+    pckt.hdr.un.echo.sequence = cnt++;
+    pckt.hdr.checksum = checksum(&pckt, sizeof(pckt));
+
+    if (sendto(sd, &pckt, sizeof(pckt), 0, (sockaddr *)addr, sizeof(*addr)) <=
+        0) {
+      LOG_ERROR("Failed to call sendto");
+    }
+
+    usleep(timeout_ms * 1000);
+  }
+
+  return 1;
+}
+[[maybe_unused]] static int
+ping(const char *adress, const int pings, const int timeout_ms = 100,
+     std::function<void(int)> draw_callback = nullptr) {
+  return ping(ip_t(*(long *)gethostbyname(adress)->h_addr), pings, timeout_ms,
+              draw_callback);
+}
+#endif // OLD VERSION
+
+static int ping(const ip_t ip, const int pings, const int timeout_ms = 100,
+                std::function<void(int)> draw_callback = nullptr) {
+  static int cnt = 1;  // ICMP sequence number
+  const int val = 255; // TTL value for outgoing packet
+
+  int pid = getpid();                       // ICMP packet id
+  protoent *proto = getprotobyname("ICMP"); // look up ICMP protocol number
+
+  // build the destination address we want to ping
+  sockaddr_in addr_ping;
+  bzero(&addr_ping, sizeof(addr_ping));
+  addr_ping.sin_family = AF_INET;     // IPv4
+  addr_ping.sin_port = 0;             // no ports for ICMP
+  addr_ping.sin_addr.s_addr = ip.raw; // target IP
+
+  // create an ICMP ping socket with SOCK_DGRAM
+  int sd = socket(PF_INET, SOCK_DGRAM, proto->p_proto);
+  if (sd < 0) {
+    LOG_ERROR("Failed creating a socket");
+    return 1;
+  }
+
+  // setup TTL (number of max hops in the network)
+  if (setsockopt(sd, SOL_IP, IP_TTL, &val, sizeof(val)) != 0) {
+    LOG_ERROR("Failed setting TTL socket option");
+    close(sd);
+    return 1;
+  }
+
+  packet pckt;
+  sockaddr_in r_addr;
+  int result = 1;
+
+  // try to ping op to 'pings' times
+  for (int loop = 0; loop < pings; loop++) {
+    if (draw_callback) {
+      draw_callback(loop); // update live status display
+    }
+
+    // fill ICMP packet: header + a small dummy payload
+    bzero(&pckt, sizeof(pckt));
+    pckt.hdr.type = ICMP_ECHO; // echo requested
+    pckt.hdr.un.echo.id = pid;
+
+    for (unsigned long i = 0; i < sizeof(pckt.msg) - 1; i++) {
+      pckt.msg[i] = i + '0';
+    }
+
+    pckt.msg[sizeof(pckt.msg) - 1] = 0;                // null-terminate
+    pckt.hdr.un.echo.sequence = cnt++;                 // unique sequence number
+    pckt.hdr.checksum = checksum(&pckt, sizeof(pckt)); // required checksum
+
+    // send msg with echo request to target
+    if (sendto(sd, &pckt, sizeof(pckt), 0, (sockaddr *)&addr_ping,
+               sizeof(addr_ping)) <= 0) {
+      LOG_ERROR("Failed to call sendto");
+    }
+
+    // wait for specific ping we just send
+    fd_set read_set;
+    FD_ZERO(&read_set);    // clear the set of sockets that should be watched
+    FD_SET(sd, &read_set); // watch the pings socket for incoming data
+
+    timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    // sleep until either a reply arrives or the timeout expires
+    if (select(sd + 1, &read_set, nullptr, nullptr, &tv) > 0) {
+      socklen_t len = sizeof(r_addr);
+
+      // read reply and check wreather it actually came from the pinged ip
+      if (recvfrom(sd, &pckt, sizeof(pckt), 0, (sockaddr *)&r_addr, &len) > 0 &&
+          r_addr.sin_addr.s_addr == ip.raw) {
+        result = 0;
+        break;
+      }
+      // otherwise reply from someone else -> keep trying
+    }
+    // otherwise select() timed out -> keep trying
+  }
+
+  close(sd);     // release socket
+  return result; // return result 0 = reachable; 1 = not reachable
+}
+
+#define PING_SUCCESSFUL 0
 
 //------------------------------------------------------------------------------
 // ROVER SEARCHING / MATCHING ALGORIHM
 //------------------------------------------------------------------------------
 
 struct match_t {
-    bool ip_lms, ip_livox, port;
-    
-    int count() const { return ip_lms + ip_livox + port; }
+  bool ip_lms, ip_livox, port;
+
+  int count() const { return ip_lms + ip_livox + port; }
 };
 static match_t perform_rover_match(int rover_index) {
-    match_t match{false, false, false};
+  match_t match{false, false, false};
 
-    bool has_valid_ip_livox = rovers[rover_index].ip_livox.raw != 0;
+  bool has_valid_ip_livox = rovers[rover_index].ip_livox.raw != 0;
 
-    // search port
-    match.port = access( rovers[rover_index].udev_symlink.c_str(), F_OK ) == ACCESS_PERMITTED;
+  // search port
+  match.port = access(rovers[rover_index].udev_symlink.c_str(), F_OK) ==
+               ACCESS_PERMITTED;
+  visualizer.print_line_with_status(
+      rover_index, TableVisualizer::Status::WAITING,
+      has_valid_ip_livox ? TableVisualizer::Status::WAITING
+                         : TableVisualizer::Status::NOT_AVAILABLE,
+      match.port ? TableVisualizer::Status::AVAILABLE
+                 : TableVisualizer::Status::NOT_AVAILABLE);
+
+  // search ip lms
+  match.ip_lms = ping(rovers[rover_index].ip_lms, config.count_ping_tries,
+                      config.ping_timeout_ms, [](int p) {
+                        visualizer.status_ping_print_callback(
+                            p, visualizer.sizes.pos_status_column_1);
+                      }) == PING_SUCCESSFUL;
+  visualizer.print_line_with_status(
+      rover_index,
+      match.ip_lms ? TableVisualizer::Status::AVAILABLE
+                   : TableVisualizer::Status::NOT_AVAILABLE,
+      has_valid_ip_livox ? TableVisualizer::Status::WAITING
+                         : TableVisualizer::Status::NOT_AVAILABLE,
+      match.port ? TableVisualizer::Status::AVAILABLE
+                 : TableVisualizer::Status::NOT_AVAILABLE,
+      has_valid_ip_livox);
+
+  // search ip livox
+  if (has_valid_ip_livox) {
+    match.ip_livox = ping(rovers[rover_index].ip_livox, config.count_ping_tries,
+                          config.ping_timeout_ms, [](int p) {
+                            visualizer.status_ping_print_callback(
+                                p, visualizer.sizes.pos_status_column_2);
+                          }) == PING_SUCCESSFUL;
     visualizer.print_line_with_status(
-        rover_index, 
-        TableVisualizer::Status::WAITING,
-        has_valid_ip_livox ? TableVisualizer::Status::WAITING : TableVisualizer::Status::NOT_AVAILABLE,
-        match.port ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE
-    );
-    
-    // search ip lms
-    match.ip_lms = ping( 
-        rovers[rover_index].ip_lms, 
-        config.count_ping_tries, 
-        config.ping_timeout_ms, 
-        [](int p){ 
-            visualizer.status_ping_print_callback(p, visualizer.sizes.pos_status_column_1); 
-        } 
-    ) == PING_SUCCESSFUL;
-    visualizer.print_line_with_status(
-        rover_index, 
-        match.ip_lms   ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE,
-        has_valid_ip_livox ? TableVisualizer::Status::WAITING : TableVisualizer::Status::NOT_AVAILABLE,
-        match.port     ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE,
-        has_valid_ip_livox
-    );
-    
-    // search ip livox
-    if ( has_valid_ip_livox) {
-        match.ip_livox = ping( 
-            rovers[rover_index].ip_livox, 
-            config.count_ping_tries, 
-            config.ping_timeout_ms, 
-            [](int p){ 
-                visualizer.status_ping_print_callback(p, visualizer.sizes.pos_status_column_2); 
-            } 
-        ) == PING_SUCCESSFUL;
-        visualizer.print_line_with_status(
-            rover_index, 
-            match.ip_lms   ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE,
-            match.ip_livox ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE,
-            match.port     ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE, 
-            false
-        );
-    }
-    
-    LOG_ANSI( CNL(1) );
+        rover_index,
+        match.ip_lms ? TableVisualizer::Status::AVAILABLE
+                     : TableVisualizer::Status::NOT_AVAILABLE,
+        match.ip_livox ? TableVisualizer::Status::AVAILABLE
+                       : TableVisualizer::Status::NOT_AVAILABLE,
+        match.port ? TableVisualizer::Status::AVAILABLE
+                   : TableVisualizer::Status::NOT_AVAILABLE,
+        false);
+  }
 
-    return match;
+  LOG_ANSI(CNL(1));
+
+  return match;
 }
 
 /**
- * @brief finds best matching rover configuration by regarding the mapped udev ports and static lms ips
- * 
+ * @brief finds best matching rover configuration by regarding the mapped udev
+ * ports and static lms ips
+ *
  * @return true if a new rover configuration was selected
  * @return false if the rover configuration is unchanged
  */
 static bool find_rover() {
-    static int previous_match_count = 0;
-    bool check_already_connected = active_rover_index != -1;
-    int best_rover_index = -1;
-    int best_match = 0;
-    bool changed = false;
+  static int previous_match_count = 0;
+  bool check_already_connected = active_rover_index != -1;
+  int best_rover_index = -1;
+  int best_match = 0;
+  bool changed = false;
+  int tie_count = 0;
+  bool mult_opt = false;
+  std::string ambiguous_msg;
 
-    std::vector<match_t> matches;
-    for( uint i=0; i < rovers.size(); i++ ) {
-        matches.emplace_back( match_t{false, false, false} );
+  std::vector<match_t> matches;
+  for (uint i = 0; i < rovers.size(); i++) {
+    matches.emplace_back(match_t{false, false, false});
+  }
+
+  // Initialize rover table with default values
+  // so that the user can see the table while the search is running
+  for (const DetailedRoverInfo &rov : rovers) {
+    LOG_ANSI(EL(2)); // clear line
+
+    visualizer.print_rover_line_default(rov, TableVisualizer::Status::WAITING,
+                                        TableVisualizer::Status::WAITING,
+                                        TableVisualizer::Status::WAITING);
+  }
+
+  // LOG_INFO("\n"); // +1
+  LOG_INFO("%s\n",
+           std::string(visualizer.sizes.table_width, '=').c_str()); // +1
+  LOG_INFO("\n");                                                   // +1
+
+  // Print rover selection status
+  LOG_ANSI(EL(2)); // clear line
+  if (check_already_connected) {
+    visualizer.print_rover_selection(
+        XSTR(BLINK;ITALIC;FG_BRIGHT_BLUE),
+        TableVisualizer::Titles::selection_status_validating,
+        XSTR(ITALIC;FG_BRIGHT_BLUE), rovers[active_rover_index].name.c_str());
+  } else {
+    visualizer.print_rover_selection(
+        XSTR(BLINK;ITALIC;FG_WHITE),
+        TableVisualizer::Titles::selection_status_searching,
+        XSTR(ITALIC;FG_GRAY), "---");
+  }
+
+  // save cursor position SCO and move back up to the first row of the table
+  // entries
+  LOG_ANSI(SCO);
+  LOG_ANSI(CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 3);
+
+  // artificially delay execution so that the user has enough time to
+  // "comprehend" what is happening
+  IF_PRINT(sleep(1));
+
+  // validate any previous connection
+  // ----------------------------------------------------------- greedily check
+  // if we are still connected to a previously connected rover
+  if (check_already_connected) {
+    if (active_rover_index > 0) {
+      // jump to rover position in table if not the first rover in the table
+      LOG_ANSI(CNL(%d), TableVisualizer::lines_per_rover * active_rover_index);
     }
 
-    // Initialize rover table with default values
-    // so that the user can see the table while the search is running
-    for( const DetailedRoverInfo& rov : rovers ) {
-        LOG_ANSI( EL(2) ); // clear line
+    matches[active_rover_index] = perform_rover_match(active_rover_index);
+    LOG_ANSI(CPL(1));
 
-        visualizer.print_rover_line_default( 
-            rov, 
-            TableVisualizer::Status::WAITING, 
-            TableVisualizer::Status::WAITING,
-            TableVisualizer::Status::WAITING
-        );
-    }
-    
-    // LOG_INFO("\n"); // +1
-    LOG_INFO("%s\n", std::string(visualizer.sizes.table_width, '=').c_str() ); // +1
-    LOG_INFO("\n"); // +1
-    
-    // Print rover selection status
-    LOG_ANSI( EL(2) ); // clear line
-    if ( check_already_connected ) {
-        visualizer.print_rover_selection(
-            XSTR(BLINK;ITALIC;FG_BRIGHT_BLUE), TableVisualizer::Titles::selection_status_validating,
-            XSTR(ITALIC;FG_BRIGHT_BLUE), rovers[active_rover_index].name.c_str()
-        );
+    if (matches[active_rover_index].count() >= previous_match_count) {
+      // we are still connected and therefore skip testing for other rovers
+
+      // jump to bottom of table
+      LOG_ANSI(CNL(%ld), TableVisualizer::lines_per_rover *
+                              (rovers.size() - active_rover_index));
+
+      // if active rover is still connected we skip testing for other rovers.
+      // YESS, this is normally considered dirty, but this improves readability
+      // of the logic and control flow over having to indent for another if
+      // clause since we actively want to skip the whole best-matching search
+      goto validated_connection;
     } else {
-        visualizer.print_rover_selection(
-            XSTR(BLINK;ITALIC;FG_WHITE), TableVisualizer::Titles::selection_status_searching,
-            XSTR(ITALIC;FG_GRAY), "---"
-        );
+      if (active_rover_index > 0) {
+        // jump back up to top rover position in table
+        LOG_ANSI(CPL(%d),
+                 TableVisualizer::lines_per_rover * active_rover_index);
+      }
+    }
+  }
+
+  // search for best matching connection
+  // --------------------------------------------------------
+  for (std::size_t i = 0; i < rovers.size(); i++) {
+    // if an rover is connected and we already checked for it above we can skip
+    // it now else i will never be -1 and active_rover_index is -1 so the if
+    // case does not execute
+    if (i == static_cast<std::size_t>(active_rover_index)) {
+      LOG_ANSI(CNL(%d),
+               TableVisualizer::lines_per_rover); // jump to next rover position
+                                                  // in table
+      continue;
     }
 
-    // save cursor position SCO and move back up to the first row of the table entries
-    LOG_ANSI( SCO );
-    LOG_ANSI( CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 3);
-    
+    matches[i] = perform_rover_match(i);
+  }
 
-    // artificially delay execution so that the user has enough time to "comprehend" what is happening
-    IF_PRINT( sleep( 1 ) );
+  best_rover_index = -1;
+  best_match = 0;
+  tie_count = 0;
 
+  for (uint i = 0; i < rovers.size(); i++) {
+    int score = matches[i].count();
 
-    // validate any previous connection -----------------------------------------------------------
-    // greedily check if we are still connected to a previously connected rover
-    if( check_already_connected ) {
-        if( active_rover_index > 0 ) {
-            // jump to rover position in table if not the first rover in the table
-            LOG_ANSI( CNL(%d), TableVisualizer::lines_per_rover * active_rover_index );
-        }
-
-        matches[active_rover_index] = perform_rover_match( active_rover_index );
-        LOG_ANSI( CPL(1) );
-
-        if( matches[active_rover_index].count() >= previous_match_count ) {
-            // we are still connected and therefore skip testing for other rovers
-            
-            // jump to bottom of table
-            LOG_ANSI( CNL(%ld), TableVisualizer::lines_per_rover * (rovers.size() - active_rover_index) );
-            
-            // if active rover is still connected we skip testing for other rovers.
-            // YESS, this is normally considered dirty, but this improves readability of the logic
-            // and control flow over having to indent for another if clause
-            // since we actively want to skip the whole best-matching search
-            goto validated_connection;
-        } else {
-            if( active_rover_index > 0 ) {
-                // jump back up to top rover position in table
-                LOG_ANSI( CPL(%d), TableVisualizer::lines_per_rover * active_rover_index );
-            }
-        }
+    if (score > best_match) {
+      best_rover_index = i;
+      best_match = score;
+      tie_count = 1;
+    } else if (score == best_match && score > 0) {
+      tie_count++;
     }
+  }
 
-    // search for best matching connection --------------------------------------------------------
-    for( std::size_t i=0; i < rovers.size(); i++ ) {
-        // if an rover is connected and we already checked for it above we can skip it now
-        // else i will never be -1 and active_rover_index is -1 so the if case does not execute
-        if ( i == static_cast<std::size_t>(active_rover_index) ) {
-            LOG_ANSI( CNL(%d), TableVisualizer::lines_per_rover ); // jump to next rover position in table
-            continue;
-        }
-
-        matches[i] = perform_rover_match( i );
-    }
-    
+  mult_opt = tie_count > 1;
+  if (mult_opt) {
     best_rover_index = -1;
-    best_match = 0;
-    for( uint i=0; i < rovers.size(); i++) {
-        if( matches[i].count() > best_match ) {
-            best_rover_index = i;
-            best_match = matches[i].count();
-        }
+  }
+
+  if (mult_opt) {
+    std::string names;
+    for (uint i = 0; i < rovers.size(); i++) {
+      if (matches[i].count() == best_match) {
+        if (!names.empty())
+          names += ", ";
+        names += rovers[i].name;
+      }
     }
 
-    changed = best_rover_index != active_rover_index;
-    active_rover_index = best_rover_index;
-    active_rover = active_rover_index == -1 ? &ROVER_DUMMY : &rovers[active_rover_index];    
+    ambiguous_msg = " AMBIGUOUS: " + names + " - check network connection ";
+  }
 
-    if ( changed ) {
-        previous_match_count = best_match;
-    }
+  changed = best_rover_index != active_rover_index;
+  active_rover_index = best_rover_index;
+  active_rover =
+      active_rover_index == -1 ? &ROVER_DUMMY : &rovers[active_rover_index];
 
-    // print rover selection status ---------------------------------------------------------------
+  if (changed) {
+    previous_match_count = best_match;
+  }
+
+  // print rover selection status
+  // ---------------------------------------------------------------
 validated_connection:
-    LOG_ANSI( CNL(2) ); // skip the separator lines between the table and selection status
-    if ( active_rover_index == -1 ) {
-        visualizer.print_rover_selection(
-            changed
-            ? XSTR(BG_BRIGHT_YELLOW;FG_BLACK)
-            : XSTR(FG_GRAY),
-            changed
-            ? TableVisualizer::Titles::selection_status_new_rover
-            : TableVisualizer::Titles::selection_status_not_changed,
-            XSTR(BG_BRIGHT_RED;FG_BLACK),
-            " NO ROVER CONNECTED "
-        );
+  LOG_ANSI(CNL(
+      2)); // skip the separator lines between the table and selection status
+  if (active_rover_index == -1) {
+    if (mult_opt) {
+      visualizer.print_rover_selection(
+          XSTR(BG_BRIGHT_YELLOW;FG_BLACK),
+          TableVisualizer::Titles::selection_status_ambiguous,
+          XSTR(BG_BRIGHT_YELLOW;FG_BLACK), ambiguous_msg.c_str());
     } else {
-        visualizer.print_rover_selection(
-            changed
-            ? XSTR(BG_BRIGHT_YELLOW;FG_BLACK)
-            : XSTR(FG_BRIGHT_GREEN),
-            changed
-            ? TableVisualizer::Titles::selection_status_new_rover
-            : TableVisualizer::Titles::selection_status_validated,
-            XSTR(FG_BRIGHT_GREEN),
-            rovers[active_rover_index].name.c_str()
-        );
+      visualizer.print_rover_selection(
+          changed ? XSTR(BG_BRIGHT_YELLOW;FG_BLACK) : XSTR(FG_GRAY),
+          changed ? TableVisualizer::Titles::selection_status_new_rover
+                  : TableVisualizer::Titles::selection_status_not_changed,
+          XSTR(BG_BRIGHT_RED;FG_BLACK), " NO ROVER CONNECTED ");
+    }
+  } else {
+    visualizer.print_rover_selection(
+        changed ? XSTR(BG_BRIGHT_YELLOW;FG_BLACK) : XSTR(FG_BRIGHT_GREEN),
+        changed ? TableVisualizer::Titles::selection_status_new_rover
+                : TableVisualizer::Titles::selection_status_validated,
+        XSTR(FG_BRIGHT_GREEN), rovers[active_rover_index].name.c_str());
+  }
+
+  // reset the cursor to the first row of the table
+  LOG_ANSI(CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 3);
+
+  // highlight the active rover in the table
+  // ----------------------------------------------------
+  if (active_rover_index != -1) {
+    if (active_rover_index > 0) {
+      LOG_ANSI(CNL(%d),
+               TableVisualizer::lines_per_rover *
+                   active_rover_index); // jump to rover position in table
     }
 
-    // reset the cursor to the first row of the table
-    LOG_ANSI( CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 3);
+    visualizer.print_rover_line_activated(
+        rovers[active_rover_index],
+        matches[active_rover_index].ip_lms
+            ? TableVisualizer::Status::AVAILABLE
+            : TableVisualizer::Status::NOT_AVAILABLE,
+        matches[active_rover_index].ip_livox
+            ? TableVisualizer::Status::AVAILABLE
+            : TableVisualizer::Status::NOT_AVAILABLE,
+        matches[active_rover_index].port
+            ? TableVisualizer::Status::AVAILABLE
+            : TableVisualizer::Status::NOT_AVAILABLE);
+    LOG_ANSI(CPL(1));
 
-    // highlight the active rover in the table ----------------------------------------------------
-    if( active_rover_index != -1 ) {
-        if ( active_rover_index > 0 ) {
-            LOG_ANSI( CNL(%d), TableVisualizer::lines_per_rover * active_rover_index ); // jump to rover position in table
-        }
-        
-        visualizer.print_rover_line_activated(
-            rovers[active_rover_index], 
-            matches[active_rover_index].ip_lms   ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE, 
-            matches[active_rover_index].ip_livox ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE, 
-            matches[active_rover_index].port     ? TableVisualizer::Status::AVAILABLE : TableVisualizer::Status::NOT_AVAILABLE
-        );
-        LOG_ANSI( CPL(1) );
+    if (active_rover_index > 0) {
+      LOG_ANSI(CPL(%d), TableVisualizer::lines_per_rover *
+                             active_rover_index); // jump back up to first row
+    }
+  }
 
-        if ( active_rover_index > 0 ) {
-            LOG_ANSI( CPL(%d), TableVisualizer::lines_per_rover * active_rover_index ); // jump back up to first row
-        }
-    }   
+  fflush(stdout); // flush output buffer for any pending output to the console
 
-    fflush( stdout ); // flush output buffer for any pending output to the console
-
-    return changed;
+  return changed;
 }
-
 
 //-----------------------------------------------------------------------------
 // ROS SPECIFIC IMPLEMENTATIONS
 //-----------------------------------------------------------------------------
 
-static inline std::string to_lower( const std::string& str ) {
-    std::string data = str;
-    std::transform(data.begin(), data.end(), data.begin(), [](unsigned char c){ return std::tolower(c); });
-    return data;
+static inline std::string to_lower(const std::string &str) {
+  std::string data = str;
+  std::transform(data.begin(), data.end(), data.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return data;
 }
 
-static bool manual_select_rover( const std::string& rover_name ) {
-    LOG_LN_INFO( "Trying to find and select the rover named \"" COL(FG_GREEN, "%s") "\"", rover_name.c_str() );
+static bool manual_select_rover(const std::string &rover_name) {
+  LOG_LN_INFO(
+      "Trying to find and select the rover named \"" COL(FG_GREEN, "%s") "\"",
+      rover_name.c_str());
 
-    for( size_t i=0; i < rovers.size(); i++ ) {
-        if( to_lower(rovers[i].name) == to_lower(rover_name) ) {
-            active_rover = &rovers[i];
-            active_rover_index = i;
+  for (size_t i = 0; i < rovers.size(); i++) {
+    if (to_lower(rovers[i].name) == to_lower(rover_name)) {
+      active_rover = &rovers[i];
+      active_rover_index = i;
 
-            LOG_LN_INFO( "Search was " COL(FG_BRIGHT_GREEN, "SUCCESSFUL") " and " COL(FG_BRIGHT_GREEN, "%s") " is now the selected Rover",
-                active_rover->name.c_str()
-            );
+      LOG_LN_INFO("Search was " COL(FG_BRIGHT_GREEN, "SUCCESSFUL") " and " COL(
+                      FG_BRIGHT_GREEN, "%s") " is now the selected Rover",
+                  active_rover->name.c_str());
 
-            return true;
-        }
+      return true;
     }
+  }
 
-    LOG_LN_WARN( "\"" COL(FG_GREEN, "%s" ) "\" was " COL(FG_BRIGHT_RED, "not found") " in the volksbot/config/rovers.yaml", rover_name.c_str() );
-    LOG_LN_WARN( "Search was " COL(FG_BRIGHT_RED, "NOT successful") " and automatic Rover search will now commence\n" );
+  LOG_LN_WARN(
+      "\"" COL(FG_GREEN, "%s") "\" was " COL(
+          FG_BRIGHT_RED, "not found") " in the volksbot/config/rovers.yaml",
+      rover_name.c_str());
+  LOG_LN_WARN("Search was " COL(
+      FG_BRIGHT_RED,
+      "NOT successful") " and automatic Rover search will now commence\n");
 
-    return false;
+  return false;
 }
 
 static void publish_rover() {
-    VB::msg::Rover rov = active_rover->to_message();
-    pub_rover->publish( rov );
+  VB::msg::Rover rov = active_rover->to_message();
+  pub_rover->publish(rov);
 }
 
 static void find_and_publish() {
-    bool found = find_rover();
-    if( found || config.always_publish ) {
-        publish_rover();
-    }
+  bool found = find_rover();
+  if (found || config.always_publish) {
+    publish_rover();
+  }
 }
 
-
-int main(int argc, char* argv[]) {
-    signal(SIGINT, [](int sig){
-        (void)sig;
-        LOG_LN_ANSI( RCP ); // restore cursor position (last SCO) // new line to flush the buffer
-        rclcpp::shutdown();
-        exit(0);
-    });
-    
-    LOG_ANSI( ED(2) CUP(1,1) ); // clear screen // and move cursor home
-    parse_yaml( PATH_YAML_ROVERS );
-
-    visualizer.set_sizes();
-    visualizer.print_table();
-
-
-    rclcpp::init(argc, argv);
-    
-    node = std::make_shared<rclcpp::Node>("volksbot_rover");
-    
-    pub_rover = node->create_publisher<msg::Rover>( TOPIC_NAME_ROVER, 1 );
-    
-    bool is_manually_set = false;
-    if( argc == 2 ) {
-        LOG_LN_INFO( "Volksbot called with argument: " COL(FG_GREEN, "%s\n"), argv[1] );
-        
-        is_manually_set = manual_select_rover( argv[1] );
-    }
-    
-    if( is_manually_set ) {
-        publish_rover();
-        timer = node->create_wall_timer( config.pub_period, publish_rover );
-    } else {
-        // move cursor back up to first table row
-        LOG_ANSI( CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 1);
-    
-        find_and_publish();
-        timer = node->create_wall_timer( config.pub_period, find_and_publish );
-    }
-
-    rclcpp::spin( node );
+int main(int argc, char *argv[]) {
+  signal(SIGINT, [](int sig) {
+    (void)sig;
+    LOG_LN_ANSI(RCP); // restore cursor position (last SCO) // new line to flush
+                      // the buffer
     rclcpp::shutdown();
+    exit(0);
+  });
 
-    return 0;
+  LOG_ANSI(ED(2) CUP(1, 1)); // clear screen // and move cursor home
+  parse_yaml(PATH_YAML_ROVERS);
+
+  visualizer.set_sizes();
+  visualizer.print_table();
+
+  rclcpp::init(argc, argv);
+
+  node = std::make_shared<rclcpp::Node>("volksbot_rover");
+
+  pub_rover = node->create_publisher<msg::Rover>(TOPIC_NAME_ROVER, 1);
+
+  bool is_manually_set = false;
+  if (argc == 2) {
+    LOG_LN_INFO("Volksbot called with argument: " COL(FG_GREEN, "%s\n"),
+                argv[1]);
+
+    is_manually_set = manual_select_rover(argv[1]);
+  }
+
+  if (is_manually_set) {
+    publish_rover();
+    timer = node->create_wall_timer(config.pub_period, publish_rover);
+  } else {
+    // move cursor back up to first table row
+    LOG_ANSI(CPL(%ld), TableVisualizer::lines_per_rover * rovers.size() + 1);
+
+    find_and_publish();
+    timer = node->create_wall_timer(config.pub_period, find_and_publish);
+  }
+
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+
+  return 0;
 }
+// clang-format on
